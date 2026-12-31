@@ -5664,6 +5664,19 @@ SRST
   .. include:: ../qemu-option-trace.rst.inc
 
 ERST
+DEF("chip-extension", HAS_ARG, QEMU_OPTION_chip_extension,
+    "-chip-extension [file=]<file>\n"
+    "                load a chip/board extension dynamic library\n",
+    QEMU_ARCH_ALL)
+SRST
+``-chip-extension file=file``
+    Load chip, board, and peripheral QOM types from an out-of-tree dynamic
+    library.  The library must implement QEMU's chip extension C ABI.  This
+    option can be given multiple times and is processed before machine help
+    and machine selection.  Loading arbitrary native code is a trusted,
+    process-wide operation.
+ERST
+
 DEF("plugin", HAS_ARG, QEMU_OPTION_plugin,
     "-plugin [file=]<file>[,<argname>=<argvalue>]\n"
     "                load a plugin\n",

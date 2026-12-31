@@ -112,6 +112,7 @@
 #include "trace.h"
 #include "trace/control.h"
 #include "qemu/plugin.h"
+#include "qemu/chip-extension.h"
 #include "qemu/queue.h"
 #include "qemu/base-arch-defs.h"
 #include "system/confidential-guest-support.h"
@@ -2890,6 +2891,7 @@ void qemu_init(int argc, char **argv)
     qemu_add_opts(&qemu_mon_opts);
     qemu_add_opts(&qemu_trace_opts);
     qemu_plugin_add_opts();
+    qemu_chip_extension_add_opts();
     qemu_add_opts(&qemu_option_rom_opts);
     qemu_add_opts(&qemu_accel_opts);
     qemu_add_opts(&qemu_mem_opts);
@@ -2935,6 +2937,9 @@ void qemu_init(int argc, char **argv)
             switch (popt->index) {
             case QEMU_OPTION_nouserconfig:
                 userconfig = false;
+                break;
+            case QEMU_OPTION_chip_extension:
+                qemu_chip_extension_load(optarg, &error_fatal);
                 break;
             }
         }
@@ -3619,6 +3624,9 @@ void qemu_init(int argc, char **argv)
                 break;
             case QEMU_OPTION_plugin:
                 qemu_plugin_opt_parse(optarg, &plugin_list);
+                break;
+            case QEMU_OPTION_chip_extension:
+                /* Loaded during the first pass, before machine selection. */
                 break;
             case QEMU_OPTION_readconfig:
                 qemu_read_config_file(optarg, qemu_parse_config_group, &error_fatal);

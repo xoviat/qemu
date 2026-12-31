@@ -268,6 +268,10 @@ enable_modules = get_option('modules') \
   .require(not get_option('prefer_static'),
            error_message: 'Modules are incompatible with static linking') \
   .allowed()
+enable_chip_extensions = get_option('chip_extensions') \
+  .require(have_system,
+           error_message: 'Chip extensions require system emulation') \
+  .allowed()
 
 #######################################
 # Variables for host and accelerators #
@@ -1071,12 +1075,17 @@ glib_cflags = []
 if enable_modules
   gmodule = dependency('gmodule-export-2.0', version: glib_req_ver, required: true,
                        method: 'pkg-config')
-elif get_option('plugins')
-  gmodule = dependency('gmodule-no-export-2.0', version: glib_req_ver, required: true,
-                       method: 'pkg-config')
+elif get_option('plugins') or enable_chip_extensions
+  gmodule_required = get_option('chip_extensions')
+  if get_option('plugins')
+    gmodule_required = true
+  endif
+  gmodule = dependency('gmodule-no-export-2.0', version: glib_req_ver,
+                       required: gmodule_required, method: 'pkg-config')
 else
   gmodule = not_found
 endif
+enable_chip_extensions = enable_chip_extensions and gmodule.found()
 
 # This workaround is required due to a bug in pkg-config file for glib as it
 # doesn't define GLIB_STATIC_COMPILATION for pkg-config --static
@@ -2475,6 +2484,7 @@ config_host_data.set('CONFIG_LINUX_AIO', libaio.found())
 config_host_data.set('CONFIG_LINUX_IO_URING', linux_io_uring.found())
 config_host_data.set('CONFIG_LIBPMEM', libpmem.found())
 config_host_data.set('CONFIG_MODULES', enable_modules)
+config_host_data.set('CONFIG_CHIP_EXTENSIONS', enable_chip_extensions)
 config_host_data.set('CONFIG_NUMA', numa.found())
 if numa.found()
   config_host_data.set('HAVE_NUMA_HAS_PREFERRED_MANY',
@@ -4772,6 +4782,7 @@ summary_info += {'user-mode emulation': have_user}
 summary_info += {'block layer':       have_block}
 summary_info += {'Install blobs':     get_option('install_blobs')}
 summary_info += {'module support':    enable_modules}
+summary_info += {'chip extension support': enable_chip_extensions}
 if enable_modules
   summary_info += {'alternative module path': get_option('module_upgrades')}
 endif

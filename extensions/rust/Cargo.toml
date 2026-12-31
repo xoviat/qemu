@@ -1,0 +1,9 @@
+[workspace]
+members = ["qemu-chip-extension", "stm32-demo"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.83"
+license = "GPL-2.0-or-later"
+publish = false
