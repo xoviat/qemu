@@ -26,6 +26,7 @@
 #include "exec/memop.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/chip-extension-cache.h"
 #include "trace.h"
 
 /* IRQ number counting:
@@ -1716,6 +1717,9 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
             /* TRD is always RAZ/WI from NS */
             mask |= R_V7M_CCR_TRD_MASK;
         }
+        if (qemu_chip_extension_cache_available()) {
+            mask |= R_V7M_CCR_DC_MASK;
+        }
         value &= mask;
 
         if (arm_feature(&cpu->env, ARM_FEATURE_V8)) {
@@ -1741,6 +1745,8 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
         }
 
         cpu->env.v7m.ccr[attrs.secure] = value;
+        qemu_chip_extension_cache_set_enabled(
+            (value & R_V7M_CCR_DC_MASK) != 0, attrs.secure);
         break;
     }
     case 0xd24: /* System Handler Control and State (SHCSR) */
@@ -2204,15 +2210,39 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
         break;
     case 0xf50: /* ICIALLU */
     case 0xf58: /* ICIMVAU */
-    case 0xf5c: /* DCIMVAC */
-    case 0xf60: /* DCISW */
-    case 0xf64: /* DCCMVAU */
-    case 0xf68: /* DCCMVAC */
-    case 0xf6c: /* DCCSW */
-    case 0xf70: /* DCCIMVAC */
-    case 0xf74: /* DCCISW */
     case 0xf78: /* BPIALL */
-        /* Cache and branch predictor maintenance: for QEMU these always NOP */
+        /* Instruction cache and branch predictor maintenance remain NOPs */
+        break;
+    case 0xf5c: /* DCIMVAC */
+        qemu_chip_extension_cache_maintenance(
+            QEMU_CHIP_EXTENSION_CACHE_INVALIDATE, value, attrs.secure);
+        break;
+    case 0xf60: /* DCISW */
+        qemu_chip_extension_cache_maintenance(
+            QEMU_CHIP_EXTENSION_CACHE_INVALIDATE_SET_WAY, value,
+            attrs.secure);
+        break;
+    case 0xf64: /* DCCMVAU */
+        qemu_chip_extension_cache_maintenance(
+            QEMU_CHIP_EXTENSION_CACHE_CLEAN, value, attrs.secure);
+        break;
+    case 0xf68: /* DCCMVAC */
+        qemu_chip_extension_cache_maintenance(
+            QEMU_CHIP_EXTENSION_CACHE_CLEAN, value, attrs.secure);
+        break;
+    case 0xf6c: /* DCCSW */
+        qemu_chip_extension_cache_maintenance(
+            QEMU_CHIP_EXTENSION_CACHE_CLEAN_SET_WAY, value, attrs.secure);
+        break;
+    case 0xf70: /* DCCIMVAC */
+        qemu_chip_extension_cache_maintenance(
+            QEMU_CHIP_EXTENSION_CACHE_CLEAN_INVALIDATE, value,
+            attrs.secure);
+        break;
+    case 0xf74: /* DCCISW */
+        qemu_chip_extension_cache_maintenance(
+            QEMU_CHIP_EXTENSION_CACHE_CLEAN_INVALIDATE_SET_WAY, value,
+            attrs.secure);
         break;
     default:
     bad_offset:
@@ -2659,6 +2689,7 @@ static void armv7m_nvic_reset(DeviceState *dev)
     memset(s->sec_vectors, 0, sizeof(s->sec_vectors));
     s->prigroup[M_REG_NS] = 0;
     s->prigroup[M_REG_S] = 0;
+    qemu_chip_extension_cache_reset();
 
     s->vectors[ARMV7M_EXCP_NMI].enabled = 1;
     /* MEM, BUS, and USAGE are enabled through

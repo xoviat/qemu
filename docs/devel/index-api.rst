@@ -9,6 +9,7 @@ generated from in-code annotations to function prototypes.
 
    bitops
    chip-extensions
+   chip-extension-cache
    loads-stores
    lockcnt
    memory

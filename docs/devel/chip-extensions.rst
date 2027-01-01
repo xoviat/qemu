@@ -38,7 +38,8 @@ C ABI
 -----
 
 The canonical, dependency-free interface is
-``include/qemu/chip-extension-abi.h``.  A library exports this symbol::
+``include/qemu/chip-extension-abi.h``.  ABI version 2 is described in detail in
+:ref:`chip-extension-cache-spec`.  A library exports this symbol::
 
    int32_t qemu_chip_extension_entry(const QemuChipExtensionHost *host);
 
@@ -62,25 +63,48 @@ changes and timer expiration.  Additional host functions provide:
 * level changes for IRQ and GPIO outputs;
 * guest physical memory reads and writes for DMA;
 * virtual-clock timers;
-* named clock rates and updates; and
-* serial frontend attachment and UART writes.
+* named clock rates and updates;
+* serial frontend attachment and UART writes; and
+* a single machine-wide D-cache/DMA coherence controller with cacheable I/O
+  regions (ABI version 2).
 
-QEMU owns QOM objects, sysbus resources, character frontends and timer
-wrappers.  The extension owns only the state pointer returned by its realize
-callback.  QEMU drops that state during unrealize.
+QEMU owns QOM objects, sysbus resources, character frontends, timer wrappers
+and cacheable MemoryRegions.  The extension owns the peripheral state pointer
+returned by its realize callback and the controller state passed to
+``cache_create``.  QEMU drops peripheral state during unrealize; controller
+state lives for the machine lifetime.
+
+D-cache/DMA coherence
+---------------------
+
+An extension can create one coherence controller with ``cache_create`` and one
+or more cacheable regions with ``cache_region_new``.  ``memory_map`` maps those
+regions and records their guest physical bases so ``device_dma_read`` and
+``device_dma_write`` can route cacheable chunks to the controller while direct
+CPU accesses to the region use the same callbacks with the CPU access type.
+
+``armv7m`` forwards CCR.DC and data-cache maintenance registers to the
+controller when one is registered.  Without a controller, CCR.DC remains
+RAZ/WI and maintenance writes remain NOPs.  See
+``include/qemu/chip-extension-cache.h`` for the internal NVIC hook.
 
 Rust wrapper
 ------------
 
 ``extensions/rust/qemu-chip-extension`` is a standalone wrapper intended only
 to be compiled into extension dylibs.  It is not part of QEMU's internal Rust
-workspace and has no QEMU link dependency.  The ``Peripheral`` trait,
-registration builders, opaque handle wrappers and entry-point macro hide the
-C FFI declarations.  Panics are caught before they can unwind into QEMU.
+workspace and has no QEMU link dependency.  The ``Peripheral`` and
+``CacheController`` traits, registration builders, opaque handle wrappers and
+entry-point macro hide the C FFI declarations.  The wrapper also provides a
+reusable functional write-back, write-allocate direct-mapped cache
+(``FunctionalCache``).  Panics are caught before they can unwind into QEMU.
 
-The example ``extensions/rust/stm32-demo`` builds an STM32-style demonstration
-``cdylib``.  It is not a complete model of a physical STM32 part.  Build it
-with::
+The example ``extensions/rust/stm32-demo`` builds two demonstrations: the
+STM32-style ``rust-stm32-demo`` machine and the Cortex-M7
+``rust-stm32m7-cache-demo`` machine, which uses a functional cache for a
+cacheable SRAM region at ``0x20000000`` and the demo peripheral's DMA
+registers to show clean and invalidate behaviour.  It is not a complete model
+of a physical STM32 part.  Build it with::
 
    cargo build --manifest-path extensions/rust/Cargo.toml
 
@@ -102,7 +126,15 @@ output through qtest::
        --library extensions/rust/target/debug/libqemu_stm32_demo_extension.so \
        --workdir build/chip-extension-test
 
-ABI version 1 constraints
+The cache coherence acceptance script uses the same emulator and library with
+the Cortex-M7 demonstration machine::
+
+   python3 extensions/rust/test_qemu_cache.py \
+       --qemu build/qemu-system-arm \
+       --library extensions/rust/target/debug/libqemu_stm32_demo_extension.so \
+       --workdir build/chip-extension-cache-test
+
+ABI version 2 constraints
 -------------------------
 
 * All host calls and extension callbacks execute on QEMU's main loop thread
@@ -111,9 +143,10 @@ ABI version 1 constraints
   enforces this boundary.
 * Libraries and registered metadata remain alive until process exit; there is
   no hot unload operation.
-* Extension peripheral state has no migration/snapshot representation in ABI
-  version 1.  Machines containing stateful extension peripherals must not be
-  used with save/restore migration.
+* Extension peripheral and coherence controller state has no
+  migration/snapshot representation in ABI version 2.  Machines containing
+  stateful extension peripherals or a cache controller must not be used with
+  save/restore migration.
 * The ABI does not yet model SSI/I2C bus controller interfaces, custom QOM
   properties, firmware loaders, device trees, or arbitrary address spaces.
   Extensions can still instantiate and wire suitable existing QOM devices.

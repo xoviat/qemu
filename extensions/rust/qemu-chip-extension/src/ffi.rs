@@ -7,7 +7,7 @@
 
 use core::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 pub const ENTRY_SYMBOL: &str = "qemu_chip_extension_entry";
 
 macro_rules! opaque_handle {
@@ -24,6 +24,7 @@ opaque_handle!(Device);
 opaque_handle!(Memory);
 opaque_handle!(Clock);
 opaque_handle!(Timer);
+opaque_handle!(Cache);
 
 pub type ErrorSet = unsafe extern "C" fn(opaque: *mut c_void, message: *const c_char);
 
@@ -83,6 +84,53 @@ pub type UartRead =
     unsafe extern "C" fn(state: *mut c_void, port: u32, buffer: *mut u8, size: i32) -> i32;
 pub type UartEvent = unsafe extern "C" fn(state: *mut c_void, port: u32, event: i32);
 pub type TimerFire = unsafe extern "C" fn(state: *mut c_void, timer_id: u32);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(C)]
+pub enum MemoryAccess {
+    Cpu = 0,
+    Dma = 1,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(C)]
+pub enum CacheOp {
+    Clean = 0,
+    Invalidate = 1,
+    CleanInvalidate = 2,
+    CleanSetWay = 3,
+    InvalidateSetWay = 4,
+    CleanInvalidateSetWay = 5,
+}
+
+pub type CacheRead = unsafe extern "C" fn(
+    state: *mut c_void,
+    region: u32,
+    offset: u64,
+    size: u32,
+    access: MemoryAccess,
+) -> u64;
+pub type CacheWrite = unsafe extern "C" fn(
+    state: *mut c_void,
+    region: u32,
+    offset: u64,
+    value: u64,
+    size: u32,
+    access: MemoryAccess,
+);
+pub type CacheSetEnabled = unsafe extern "C" fn(state: *mut c_void, enabled: bool, secure: bool);
+pub type CacheMaintenance =
+    unsafe extern "C" fn(state: *mut c_void, op: CacheOp, address: u64, secure: bool) -> i32;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct CacheOps {
+    pub struct_size: u32,
+    pub read: Option<CacheRead>,
+    pub write: Option<CacheWrite>,
+    pub set_enabled: Option<CacheSetEnabled>,
+    pub maintenance: Option<CacheMaintenance>,
+}
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -287,6 +335,25 @@ pub struct Host {
     pub timer_mod_after_ns: Option<unsafe extern "C" fn(timer: *mut Timer, delay_ns: u64)>,
     pub timer_cancel: Option<unsafe extern "C" fn(timer: *mut Timer)>,
     pub clock_get_virtual_ns: Option<unsafe extern "C" fn() -> i64>,
+
+    pub cache_create: Option<
+        unsafe extern "C" fn(
+            machine: *mut Machine,
+            name: *const c_char,
+            state: *mut c_void,
+            ops: *const CacheOps,
+            error: *mut Error,
+        ) -> *mut Cache,
+    >,
+    pub cache_region_new: Option<
+        unsafe extern "C" fn(
+            cache: *mut Cache,
+            name: *const c_char,
+            region: u32,
+            size: u64,
+            error: *mut Error,
+        ) -> *mut Memory,
+    >,
 }
 
 pub type Entry = unsafe extern "C" fn(host: *const Host) -> i32;

@@ -4,10 +4,13 @@
 //! This is an API example, not a complete model of a particular STM32 chip.
 //! CPU, NVIC, memory, clocks, chardev, DMA, and timers are provided by QEMU.
 
-use qemu_chip_extension::{Device, MachineInfo, MmioRegion, Peripheral, PeripheralInfo, Timer};
+use qemu_chip_extension::{
+    Device, FunctionalCache, MachineInfo, MmioRegion, Peripheral, PeripheralInfo, Timer,
+};
 
 const ARMV7M_TYPE: &str = "armv7m";
 const CORTEX_M4_CPU_TYPE: &str = "cortex-m4-arm-cpu";
+const CORTEX_M7_CPU_TYPE: &str = "cortex-m7-arm-cpu";
 const DEMO_PERIPHERAL_TYPE: &str = "rust-stm32-demo-peripheral";
 
 const FLASH_BASE: u64 = 0x0800_0000;
@@ -16,6 +19,15 @@ const SRAM_BASE: u64 = 0x2000_0000;
 const SRAM_SIZE: u64 = 128 * 1024;
 const DEMO_BASE: u64 = 0x4000_0000;
 const SYSCLK_HZ: u32 = 16_000_000;
+
+const CACHE_DEMO_NC_RAM_BASE: u64 = 0x3000_0000;
+const CACHE_DEMO_NC_RAM_SIZE: u64 = 64 * 1024;
+const CACHE_DEMO_SRAM_BASE: u64 = 0x2000_0000;
+const CACHE_DEMO_SRAM_SIZE: u64 = 128 * 1024;
+const CACHE_DEMO_REGION_ID: u32 = 0;
+/* Demonstration geometry only: 32-byte lines, 256 direct-mapped entries. */
+const CACHE_DEMO_LINE_SIZE: usize = 32;
+const CACHE_DEMO_LINE_COUNT: usize = 256;
 
 struct DemoPeripheral {
     device: Device,
@@ -176,6 +188,76 @@ qemu_chip_extension::qemu_chip_extension_entry!(|registry| {
             &machine
                 .cpu_type()
                 .unwrap_or_else(|| CORTEX_M4_CPU_TYPE.to_owned()),
+        )?;
+        armv7m.set_bool("enable-bitband", true)?;
+        armv7m.set_memory(
+            "memory",
+            machine.system_memory().ok_or_else(|| {
+                qemu_chip_extension::ExtensionError::new("system memory is missing")
+            })?,
+        )?;
+        armv7m.connect_clock("cpuclk", sysclk)?;
+        armv7m.connect_clock("refclk", sysclk)?;
+        armv7m.realize()?;
+
+        let peripheral = machine.new_device(DEMO_PERIPHERAL_TYPE, "demo")?;
+        peripheral.connect_clock("sysclk", sysclk)?;
+        peripheral.realize()?;
+        peripheral.mmio_map(0, DEMO_BASE)?;
+        peripheral.connect_irq(0, armv7m, 0)?;
+        peripheral.connect_gpio(0, peripheral, 0)?;
+        peripheral.attach_uart(0, 0)?;
+        Ok(())
+    })?;
+
+    let mut cache_machine = MachineInfo::new(
+        "rust-stm32m7-cache-demo",
+        "Cortex-M7 D-cache and extension DMA coherence demonstration board",
+        CORTEX_M7_CPU_TYPE,
+    );
+    cache_machine.default_ram_id = Some("rust-stm32m7-cache-demo.ram");
+    cache_machine.default_ram_size = CACHE_DEMO_NC_RAM_SIZE;
+    registry.machine(cache_machine, |machine| {
+        let noncacheable_ram = machine
+            .ram()
+            .ok_or_else(|| qemu_chip_extension::ExtensionError::new("default RAM is missing"))?;
+        noncacheable_ram.map(CACHE_DEMO_NC_RAM_BASE)?;
+
+        let flash = machine.new_rom("rust-stm32m7-cache-demo.flash", FLASH_SIZE)?;
+        flash.map(FLASH_BASE)?;
+        machine
+            .new_alias("rust-stm32m7-cache-demo.flash.alias", flash, 0, FLASH_SIZE)?
+            .map(0)?;
+
+        /*
+         * The functional cache uses explicit demonstration geometry
+         * (32-byte lines, 256 direct-mapped entries, 8 KiB total) rather
+         * than claiming STM32F7/H7 cache geometry.
+         */
+        let controller = FunctionalCache::with_region(
+            CACHE_DEMO_REGION_ID,
+            CACHE_DEMO_SRAM_BASE,
+            CACHE_DEMO_SRAM_SIZE,
+            CACHE_DEMO_LINE_SIZE,
+            CACHE_DEMO_LINE_COUNT,
+        )?;
+        let cache = machine.create_cache("rust-stm32m7-cache-demo.cache", controller)?;
+        let sram = cache.new_region(
+            "rust-stm32m7-cache-demo.sram",
+            CACHE_DEMO_REGION_ID,
+            CACHE_DEMO_SRAM_SIZE,
+        )?;
+        sram.map(CACHE_DEMO_SRAM_BASE)?;
+
+        let sysclk = machine.new_clock("SYSCLK", SYSCLK_HZ)?;
+        let armv7m = machine.new_device(ARMV7M_TYPE, "armv7m")?;
+        armv7m.set_uint("num-irq", 32)?;
+        armv7m.set_uint("num-prio-bits", 4)?;
+        armv7m.set_string(
+            "cpu-type",
+            &machine
+                .cpu_type()
+                .unwrap_or_else(|| CORTEX_M7_CPU_TYPE.to_owned()),
         )?;
         armv7m.set_bool("enable-bitband", true)?;
         armv7m.set_memory(

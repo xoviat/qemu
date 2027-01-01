@@ -20,7 +20,7 @@
 extern "C" {
 #endif
 
-#define QEMU_CHIP_EXTENSION_ABI_VERSION 1u
+#define QEMU_CHIP_EXTENSION_ABI_VERSION 2u
 #define QEMU_CHIP_EXTENSION_ENTRY_SYMBOL "qemu_chip_extension_entry"
 
 typedef struct QemuChipExtensionMachine QemuChipExtensionMachine;
@@ -28,6 +28,7 @@ typedef struct QemuChipExtensionDevice QemuChipExtensionDevice;
 typedef struct QemuChipExtensionMemory QemuChipExtensionMemory;
 typedef struct QemuChipExtensionClock QemuChipExtensionClock;
 typedef struct QemuChipExtensionTimer QemuChipExtensionTimer;
+typedef struct QemuChipExtensionCache QemuChipExtensionCache;
 
 /*
  * Errors cross the ABI as borrowed, NUL-terminated UTF-8 strings.  The set
@@ -91,6 +92,40 @@ typedef int32_t QemuChipExtensionUartRead(
 typedef void QemuChipExtensionUartEvent(
     void *state, uint32_t port, int32_t event);
 typedef void QemuChipExtensionTimerFire(void *state, uint32_t timer_id);
+
+typedef enum QemuChipExtensionMemoryAccess {
+    QEMU_CHIP_EXTENSION_MEMORY_ACCESS_CPU = 0,
+    QEMU_CHIP_EXTENSION_MEMORY_ACCESS_DMA = 1,
+} QemuChipExtensionMemoryAccess;
+
+typedef enum QemuChipExtensionCacheOp {
+    QEMU_CHIP_EXTENSION_CACHE_CLEAN = 0,
+    QEMU_CHIP_EXTENSION_CACHE_INVALIDATE = 1,
+    QEMU_CHIP_EXTENSION_CACHE_CLEAN_INVALIDATE = 2,
+    QEMU_CHIP_EXTENSION_CACHE_CLEAN_SET_WAY = 3,
+    QEMU_CHIP_EXTENSION_CACHE_INVALIDATE_SET_WAY = 4,
+    QEMU_CHIP_EXTENSION_CACHE_CLEAN_INVALIDATE_SET_WAY = 5,
+} QemuChipExtensionCacheOp;
+
+typedef uint64_t QemuChipExtensionCacheRead(
+    void *state, uint32_t region, uint64_t offset, uint32_t size,
+    QemuChipExtensionMemoryAccess access);
+typedef void QemuChipExtensionCacheWrite(
+    void *state, uint32_t region, uint64_t offset, uint64_t value,
+    uint32_t size, QemuChipExtensionMemoryAccess access);
+typedef void QemuChipExtensionCacheSetEnabled(
+    void *state, bool enabled, bool secure);
+typedef int32_t QemuChipExtensionCacheMaintenance(
+    void *state, QemuChipExtensionCacheOp op, uint64_t address,
+    bool secure);
+
+typedef struct QemuChipExtensionCacheOps {
+    uint32_t struct_size;
+    QemuChipExtensionCacheRead *read;
+    QemuChipExtensionCacheWrite *write;
+    QemuChipExtensionCacheSetEnabled *set_enabled;
+    QemuChipExtensionCacheMaintenance *maintenance;
+} QemuChipExtensionCacheOps;
 
 typedef struct QemuChipExtensionPeripheralOps {
     QemuChipExtensionPeripheralRealize *realize;
@@ -219,6 +254,14 @@ typedef struct QemuChipExtensionHost {
         uint64_t delay_ns);
     void (*timer_cancel)(QemuChipExtensionTimer *timer);
     int64_t (*clock_get_virtual_ns)(void);
+
+    QemuChipExtensionCache *(*cache_create)(
+        QemuChipExtensionMachine *machine, const char *name, void *state,
+        const QemuChipExtensionCacheOps *ops,
+        QemuChipExtensionError *error);
+    QemuChipExtensionMemory *(*cache_region_new)(
+        QemuChipExtensionCache *cache, const char *name, uint32_t region,
+        uint64_t size, QemuChipExtensionError *error);
 } QemuChipExtensionHost;
 
 typedef int32_t QemuChipExtensionEntry(const QemuChipExtensionHost *host);

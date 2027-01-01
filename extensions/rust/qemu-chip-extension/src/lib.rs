@@ -7,11 +7,15 @@
 //!
 //! All handles are main-thread-only.  Calls into QEMU must occur from an
 //! extension callback while QEMU holds the BQL.  Save/restore migration is not
-//! part of ABI version 1.
+//! part of ABI version 2.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod cache;
 pub mod ffi;
+
+pub use cache::{CacheController, FunctionalCache};
+pub use ffi::{CacheOp, MemoryAccess};
 
 use core::ffi::{c_char, c_void};
 use std::ffi::{CStr, CString};
@@ -250,7 +254,7 @@ impl Registry {
         }
         if (host.struct_size as usize) < std::mem::size_of::<ffi::Host>() {
             return Err(ExtensionError::new(
-                "QEMU host table is smaller than ABI v1",
+                "QEMU host table is smaller than ABI v2",
             ));
         }
         Ok(Self {
@@ -569,6 +573,64 @@ unsafe extern "C" fn peripheral_timer_fire_trampoline<P: Peripheral>(
     }));
 }
 
+unsafe extern "C" fn cache_read_trampoline<C: CacheController>(
+    state: *mut c_void,
+    region: u32,
+    offset: u64,
+    size: u32,
+    access: ffi::MemoryAccess,
+) -> u64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        match unsafe { (state as *mut C).as_mut() } {
+            Some(controller) => controller.read(region, offset, size, access),
+            None => 0,
+        }
+    }))
+    .unwrap_or(0)
+}
+
+unsafe extern "C" fn cache_write_trampoline<C: CacheController>(
+    state: *mut c_void,
+    region: u32,
+    offset: u64,
+    value: u64,
+    size: u32,
+    access: ffi::MemoryAccess,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(controller) = unsafe { (state as *mut C).as_mut() } {
+            controller.write(region, offset, value, size, access);
+        }
+    }));
+}
+
+unsafe extern "C" fn cache_set_enabled_trampoline<C: CacheController>(
+    state: *mut c_void,
+    enabled: bool,
+    secure: bool,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(controller) = unsafe { (state as *mut C).as_mut() } {
+            controller.set_enabled(enabled, secure);
+        }
+    }));
+}
+
+unsafe extern "C" fn cache_maintenance_trampoline<C: CacheController>(
+    state: *mut c_void,
+    op: ffi::CacheOp,
+    address: u64,
+    secure: bool,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        match unsafe { (state as *mut C).as_mut() } {
+            Some(controller) => controller.maintenance(op, address, secure),
+            None => -1,
+        }
+    }))
+    .unwrap_or(-1)
+}
+
 /// Board construction context.  Handles are valid only on QEMU's main thread.
 pub struct MachineContext {
     raw: NonNull<ffi::Machine>,
@@ -682,6 +744,50 @@ impl MachineContext {
             _not_send: PhantomData,
         })
     }
+
+    /// Create the machine's single coherence controller and return its handle.
+    ///
+    /// QEMU keeps the controller state alive for the machine lifetime; there is
+    /// no destroy callback in the ABI, so the boxed Rust controller is not
+    /// reclaimed.
+    pub fn create_cache<C>(&self, name: &str, controller: C) -> Result<Cache>
+    where
+        C: CacheController,
+    {
+        let function = self
+            .host
+            .cache_create
+            .ok_or_else(|| ExtensionError::new("host lacks cache_create"))?;
+        let name = cstring(name)?;
+        let state = Box::into_raw(Box::new(controller));
+        let ops = ffi::CacheOps {
+            struct_size: std::mem::size_of::<ffi::CacheOps>() as u32,
+            read: Some(cache_read_trampoline::<C>),
+            write: Some(cache_write_trampoline::<C>),
+            set_enabled: Some(cache_set_enabled_trampoline::<C>),
+            maintenance: Some(cache_maintenance_trampoline::<C>),
+        };
+        let raw = match pointer_with_error(|error| unsafe {
+            function(
+                self.raw.as_ptr(),
+                name.as_ptr(),
+                state as *mut c_void,
+                &ops,
+                error,
+            )
+        }) {
+            Ok(raw) => raw,
+            Err(error) => {
+                unsafe { drop(Box::from_raw(state)) };
+                return Err(error);
+            }
+        };
+        Ok(Cache {
+            raw,
+            host: self.host,
+            _not_send: PhantomData,
+        })
+    }
 }
 
 unsafe fn borrowed_string(value: *const c_char) -> Option<String> {
@@ -718,6 +824,32 @@ impl Memory {
             .memory_map
             .ok_or_else(|| ExtensionError::new("host lacks memory_map"))?;
         call_with_error(|_error| unsafe { function(self.raw.as_ptr(), address) })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Cache {
+    raw: NonNull<ffi::Cache>,
+    host: &'static ffi::Host,
+    _not_send: PhantomData<Rc<()>>,
+}
+
+impl Cache {
+    /// Create a cacheable region backed by the registered controller.
+    pub fn new_region(&self, name: &str, region: u32, size: u64) -> Result<Memory> {
+        let function = self
+            .host
+            .cache_region_new
+            .ok_or_else(|| ExtensionError::new("host lacks cache_region_new"))?;
+        let name = cstring(name)?;
+        let raw = pointer_with_error(|error| unsafe {
+            function(self.raw.as_ptr(), name.as_ptr(), region, size, error)
+        })?;
+        Ok(Memory {
+            raw,
+            host: self.host,
+            _not_send: PhantomData,
+        })
     }
 }
 
@@ -995,7 +1127,7 @@ macro_rules! qemu_chip_extension_entry {
     ($register:expr) => {
         #[no_mangle]
         pub unsafe extern "C" fn qemu_chip_extension_entry(host: *const $crate::ffi::Host) -> i32 {
-            // SAFETY: QEMU calls this entry point with its ABI v1 host table.
+            // SAFETY: QEMU calls this entry point with its ABI v2 host table.
             unsafe { $crate::entry(host, $register) }
         }
     };

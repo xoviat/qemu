@@ -11,9 +11,12 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
+#include "qemu/log.h"
 #include "qemu/option.h"
 #include "qemu/chip-extension.h"
 #include "qemu/chip-extension-abi.h"
+#include "qemu/chip-extension-cache.h"
 #include "qapi/error.h"
 #include "qom/object.h"
 #include "exec/memop.h"
@@ -158,6 +161,27 @@ typedef struct ChipExtTimer {
     uint32_t timer_id;
 } ChipExtTimer;
 
+typedef struct ChipExtCacheRegion ChipExtCacheRegion;
+
+typedef struct ChipExtCache {
+    char *name;
+    MachineState *machine;
+    void *state;
+    QemuChipExtensionCacheOps ops;
+    GPtrArray *regions;
+    GPtrArray *mapped;
+} ChipExtCache;
+
+struct ChipExtCacheRegion {
+    MemoryRegion mr;
+    MemoryRegionOps ops;
+    ChipExtCache *cache;
+    uint32_t region;
+    uint64_t size;
+    bool mapped;
+    uint64_t base;
+};
+
 typedef struct ChipExtDevice {
     SysBusDevice parent_obj;
 
@@ -206,6 +230,11 @@ static GHashTable *chip_ext_device_classes;
 static GHashTable *chip_ext_loaded;
 /* MemoryRegion already given to memory_region_add_subregion(). */
 static GHashTable *chip_ext_mapped;
+/* Registered coherence controller and cacheable MemoryRegion lookup. */
+static ChipExtCache *chip_ext_cache;
+static GHashTable *chip_ext_cache_mrs;
+
+static ChipExtCacheRegion *chip_ext_cache_region_for_mr(MemoryRegion *mr);
 
 static QemuOptsList qemu_chip_extension_opts;
 
@@ -1020,6 +1049,155 @@ chip_ext_machine_get_system_memory(QemuChipExtensionMachine *machine)
     return (QemuChipExtensionMemory *)get_system_memory();
 }
 
+static bool chip_ext_cache_size_valid(uint32_t size)
+{
+    return size == 1 || size == 2 || size == 4 || size == 8;
+}
+
+static ChipExtCacheRegion *chip_ext_cache_region_for_mr(MemoryRegion *mr)
+{
+    if (!mr || !chip_ext_cache_mrs) {
+        return NULL;
+    }
+    return g_hash_table_lookup(chip_ext_cache_mrs, mr);
+}
+
+static uint64_t chip_ext_cache_mr_read(void *opaque, hwaddr addr,
+                                       unsigned size)
+{
+    ChipExtCacheRegion *region = opaque;
+
+    if (!chip_ext_cache_size_valid(size)) {
+        return 0;
+    }
+    return region->cache->ops.read(region->cache->state, region->region,
+                                   addr, size,
+                                   QEMU_CHIP_EXTENSION_MEMORY_ACCESS_CPU);
+}
+
+static void chip_ext_cache_mr_write(void *opaque, hwaddr addr,
+                                    uint64_t value, unsigned size)
+{
+    ChipExtCacheRegion *region = opaque;
+
+    if (!chip_ext_cache_size_valid(size)) {
+        return;
+    }
+    region->cache->ops.write(region->cache->state, region->region, addr,
+                             value, size,
+                             QEMU_CHIP_EXTENSION_MEMORY_ACCESS_CPU);
+}
+
+static QemuChipExtensionCache *
+chip_ext_cache_create(QemuChipExtensionMachine *machine, const char *name,
+                      void *state, const QemuChipExtensionCacheOps *ops,
+                      QemuChipExtensionError *error)
+{
+    MachineState *ms = chip_ext_current_machine(machine, error);
+    ChipExtCache *cache;
+
+    if (!ms) {
+        return NULL;
+    }
+    if (chip_ext_cache) {
+        chip_ext_error_setf(error,
+                            "machine already has a coherence controller");
+        return NULL;
+    }
+    if (!name || !name[0]) {
+        chip_ext_error_setf(error, "cache controller name is missing");
+        return NULL;
+    }
+    if (!ops || ops->struct_size < sizeof(*ops)) {
+        chip_ext_error_setf(error, "cache operations table is too small");
+        return NULL;
+    }
+    if (!ops->read || !ops->write || !ops->set_enabled ||
+        !ops->maintenance) {
+        chip_ext_error_setf(error,
+                            "cache controller must provide read, write, "
+                            "set_enabled and maintenance operations");
+        return NULL;
+    }
+
+    cache = g_new0(ChipExtCache, 1);
+    cache->name = g_strdup(name);
+    cache->machine = ms;
+    cache->state = state;
+    cache->ops = *ops;
+    cache->regions = g_ptr_array_new();
+    cache->mapped = g_ptr_array_new();
+    if (!chip_ext_cache_mrs) {
+        chip_ext_cache_mrs = g_hash_table_new(NULL, NULL);
+    }
+    chip_ext_cache = cache;
+    return (QemuChipExtensionCache *)cache;
+}
+
+static QemuChipExtensionMemory *
+chip_ext_cache_region_new(QemuChipExtensionCache *cache, const char *name,
+                          uint32_t region, uint64_t size,
+                          QemuChipExtensionError *error)
+{
+    ChipExtCache *c = (ChipExtCache *)cache;
+    g_autofree char *propname = NULL;
+    ChipExtCacheRegion *creg;
+    guint i;
+
+    if (!c || c != chip_ext_cache) {
+        chip_ext_error_setf(error, "invalid cache controller handle");
+        return NULL;
+    }
+    if (!c->machine || OBJECT(c->machine) != qdev_get_machine()) {
+        chip_ext_error_setf(error,
+                            "cache controller is not for the running machine");
+        return NULL;
+    }
+    if (!name || !name[0]) {
+        chip_ext_error_setf(error, "cache region name is missing");
+        return NULL;
+    }
+    if (!size) {
+        chip_ext_error_setf(error, "cache region '%s' has zero size", name);
+        return NULL;
+    }
+    for (i = 0; i < c->regions->len; i++) {
+        ChipExtCacheRegion *existing = g_ptr_array_index(c->regions, i);
+
+        if (existing->region == region) {
+            chip_ext_error_setf(error,
+                                "cache region %u is already defined", region);
+            return NULL;
+        }
+    }
+
+    propname = chip_ext_region_propname(name);
+    if (object_property_find(machine_get_container("unattached"), propname)) {
+        chip_ext_error_setf(error, "cache region name '%s' is already used",
+                            name);
+        return NULL;
+    }
+
+    creg = g_new0(ChipExtCacheRegion, 1);
+    creg->cache = c;
+    creg->region = region;
+    creg->size = size;
+    creg->ops.read = chip_ext_cache_mr_read;
+    creg->ops.write = chip_ext_cache_mr_write;
+    creg->ops.endianness = DEVICE_LITTLE_ENDIAN;
+    creg->ops.valid.min_access_size = 1;
+    creg->ops.valid.max_access_size = 8;
+    creg->ops.valid.unaligned = true;
+    creg->ops.impl.min_access_size = 1;
+    creg->ops.impl.max_access_size = 8;
+    creg->ops.impl.unaligned = true;
+    memory_region_init_io(&creg->mr, NULL, &creg->ops, creg, name, size);
+
+    g_ptr_array_add(c->regions, creg);
+    g_hash_table_insert(chip_ext_cache_mrs, &creg->mr, creg);
+    return (QemuChipExtensionMemory *)&creg->mr;
+}
+
 static QemuChipExtensionMemory *
 chip_ext_memory_new_ram(QemuChipExtensionMachine *machine, const char *name,
                         uint64_t size, QemuChipExtensionError *error)
@@ -1117,6 +1295,11 @@ chip_ext_memory_new_alias(QemuChipExtensionMachine *machine, const char *name,
         chip_ext_error_setf(error, "alias '%s' has no original region", name);
         return NULL;
     }
+    if (chip_ext_cache_region_for_mr(mr)) {
+        chip_ext_error_setf(error,
+                            "alias '%s' cannot alias a cacheable region", name);
+        return NULL;
+    }
     if (!size) {
         chip_ext_error_setf(error, "memory region '%s' has zero size", name);
         return NULL;
@@ -1146,6 +1329,7 @@ static int32_t chip_ext_memory_map(QemuChipExtensionMemory *memory,
                                    uint64_t address)
 {
     MemoryRegion *mr = (MemoryRegion *)memory;
+    ChipExtCacheRegion *creg;
 
     if (!mr) {
         return -1;
@@ -1157,7 +1341,33 @@ static int32_t chip_ext_memory_map(QemuChipExtensionMemory *memory,
         return -1;
     }
 
+    creg = chip_ext_cache_region_for_mr(mr);
+    if (creg) {
+        uint64_t size = memory_region_size(mr);
+        uint64_t end;
+        guint i;
+
+        if (address > UINT64_MAX - size) {
+            return -1;
+        }
+        end = address + size;
+        for (i = 0; i < creg->cache->mapped->len; i++) {
+            ChipExtCacheRegion *other =
+                g_ptr_array_index(creg->cache->mapped, i);
+
+            if (address < other->base + other->size &&
+                other->base < end) {
+                return -1;
+            }
+        }
+    }
+
     memory_region_add_subregion(get_system_memory(), address, mr);
+    if (creg) {
+        creg->base = address;
+        creg->mapped = true;
+        g_ptr_array_add(creg->cache->mapped, creg);
+    }
     g_hash_table_insert(chip_ext_mapped, mr, GINT_TO_POINTER(1));
     return 0;
 }
@@ -1663,34 +1873,155 @@ static void chip_ext_device_clock_set_hz(QemuChipExtensionDevice *device,
     }
 }
 
+static bool chip_ext_cache_find_mapped(ChipExtCache *cache, uint64_t address,
+                                       ChipExtCacheRegion **out)
+{
+    guint i;
+
+    for (i = 0; i < cache->mapped->len; i++) {
+        ChipExtCacheRegion *region = g_ptr_array_index(cache->mapped, i);
+
+        if (address >= region->base &&
+            address - region->base < region->size) {
+            *out = region;
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint64_t chip_ext_cache_next_mapped(ChipExtCache *cache,
+                                           uint64_t address)
+{
+    uint64_t next = UINT64_MAX;
+    guint i;
+
+    for (i = 0; i < cache->mapped->len; i++) {
+        ChipExtCacheRegion *region = g_ptr_array_index(cache->mapped, i);
+
+        if (region->base > address && region->base < next) {
+            next = region->base;
+        }
+    }
+    return next;
+}
+
+static uint32_t chip_ext_cache_chunk_len(uint64_t limit)
+{
+    if (limit >= 8) {
+        return 8;
+    }
+    if (limit >= 4) {
+        return 4;
+    }
+    if (limit >= 2) {
+        return 2;
+    }
+    return 1;
+}
+
+static int32_t chip_ext_device_dma_transfer(QemuChipExtensionDevice *device,
+                                            uint64_t address, uint8_t *buffer,
+                                            uint32_t size, bool is_write)
+{
+    ChipExtCache *cache = chip_ext_cache;
+    uint32_t done = 0;
+
+    if (!device) {
+        return -1;
+    }
+    if (!size) {
+        return 0;
+    }
+    if (!buffer) {
+        return -1;
+    }
+    if (address > UINT64_MAX - (uint64_t)size) {
+        return -1;
+    }
+
+    while (done < size) {
+        uint64_t current = address + done;
+        uint32_t remaining = size - done;
+        ChipExtCacheRegion *region = NULL;
+
+        if (cache && chip_ext_cache_find_mapped(cache, current, &region)) {
+            uint64_t offset = current - region->base;
+            uint64_t limit = MIN((uint64_t)remaining,
+                                 region->size - offset);
+            uint32_t chunk;
+
+            if (offset & 7) {
+                uint64_t boundary = 8 - (offset & 7);
+
+                if (boundary < limit) {
+                    limit = boundary;
+                }
+            }
+            chunk = chip_ext_cache_chunk_len(limit);
+            if (!chip_ext_cache_size_valid(chunk)) {
+                return -1;
+            }
+            if (is_write) {
+                uint64_t value = ldn_le_p(buffer + done, chunk);
+
+                if (!region->cache->ops.write) {
+                    return -1;
+                }
+                region->cache->ops.write(
+                    region->cache->state, region->region, offset, value,
+                    chunk, QEMU_CHIP_EXTENSION_MEMORY_ACCESS_DMA);
+            } else {
+                uint64_t value;
+
+                if (!region->cache->ops.read) {
+                    return -1;
+                }
+                value = region->cache->ops.read(
+                    region->cache->state, region->region, offset, chunk,
+                    QEMU_CHIP_EXTENSION_MEMORY_ACCESS_DMA);
+                stn_le_p(buffer + done, chunk, value);
+            }
+            done += chunk;
+        } else {
+            uint64_t limit = remaining;
+            uint32_t chunk;
+
+            if (cache) {
+                uint64_t next = chip_ext_cache_next_mapped(cache, current);
+
+                if (next != UINT64_MAX && next - current < limit) {
+                    limit = next - current;
+                }
+            }
+            if (!limit) {
+                return -1;
+            }
+            chunk = (uint32_t)limit;
+            if (address_space_rw(&address_space_memory, current,
+                                 MEMTXATTRS_UNSPECIFIED, buffer + done,
+                                 chunk, is_write) != MEMTX_OK) {
+                return -1;
+            }
+            done += chunk;
+        }
+    }
+    return 0;
+}
+
 static int32_t chip_ext_device_dma_read(QemuChipExtensionDevice *device,
                                         uint64_t address, uint8_t *buffer,
                                         uint32_t size)
 {
-    if (!device || !buffer || !size) {
-        return -1;
-    }
-    if (address_space_rw(&address_space_memory, address,
-                         MEMTXATTRS_UNSPECIFIED, buffer, size,
-                         false) != MEMTX_OK) {
-        return -1;
-    }
-    return 0;
+    return chip_ext_device_dma_transfer(device, address, buffer, size, false);
 }
 
 static int32_t chip_ext_device_dma_write(QemuChipExtensionDevice *device,
                                          uint64_t address,
                                          const uint8_t *buffer, uint32_t size)
 {
-    if (!device || !buffer || !size) {
-        return -1;
-    }
-    if (address_space_rw(&address_space_memory, address,
-                         MEMTXATTRS_UNSPECIFIED, (void *)buffer, size,
-                         true) != MEMTX_OK) {
-        return -1;
-    }
-    return 0;
+    return chip_ext_device_dma_transfer(device, address, (uint8_t *)buffer,
+                                        size, true);
 }
 
 static QemuChipExtensionTimer *
@@ -1747,6 +2078,45 @@ static int64_t chip_ext_clock_get_virtual_ns(void)
     return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 }
 
+bool qemu_chip_extension_cache_available(void)
+{
+    return chip_ext_cache != NULL;
+}
+
+void qemu_chip_extension_cache_reset(void)
+{
+    if (chip_ext_cache) {
+        chip_ext_cache->ops.set_enabled(chip_ext_cache->state, false, true);
+    }
+}
+
+void qemu_chip_extension_cache_set_enabled(bool enabled, bool secure)
+{
+    if (chip_ext_cache) {
+        chip_ext_cache->ops.set_enabled(chip_ext_cache->state, enabled,
+                                        secure);
+    }
+}
+
+int32_t qemu_chip_extension_cache_maintenance(QemuChipExtensionCacheOp op,
+                                              uint64_t address, bool secure)
+{
+    int32_t ret;
+
+    if (!chip_ext_cache) {
+        return -1;
+    }
+    ret = chip_ext_cache->ops.maintenance(chip_ext_cache->state, op, address,
+                                          secure);
+    if (ret != 0) {
+        qemu_log_mask(LOG_UNIMP,
+                      "chip extension cache: maintenance operation %d "
+                      "is not implemented for address 0x%" PRIx64 "\n",
+                      (int)op, address);
+    }
+    return ret;
+}
+
 static const QemuChipExtensionHost chip_ext_host = {
     .abi_version = QEMU_CHIP_EXTENSION_ABI_VERSION,
     .struct_size = sizeof(QemuChipExtensionHost),
@@ -1793,6 +2163,9 @@ static const QemuChipExtensionHost chip_ext_host = {
     .timer_mod_after_ns = chip_ext_timer_mod_after_ns,
     .timer_cancel = chip_ext_timer_cancel,
     .clock_get_virtual_ns = chip_ext_clock_get_virtual_ns,
+
+    .cache_create = chip_ext_cache_create,
+    .cache_region_new = chip_ext_cache_region_new,
 };
 
 /* --- option parsing and loading ----------------------------------------- */

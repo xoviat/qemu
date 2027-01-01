@@ -12,10 +12,18 @@ import time
 
 DEMO_BASE = 0x40000000
 SRAM_BASE = 0x20000000
+CCR_ADDR = 0xE000ED14
+CCR_DC = 1 << 16
 
 
 class Qtest:
-    def __init__(self, qemu: Path, library: Path, workdir: Path):
+    def __init__(
+        self,
+        qemu: Path,
+        library: Path,
+        workdir: Path,
+        machine: str = "rust-stm32-demo",
+    ):
         workdir.mkdir(parents=True, exist_ok=True)
         self.uart_log = workdir / "uart.log"
         self.proc = subprocess.Popen(
@@ -26,7 +34,7 @@ class Qtest:
                 "-serial", f"file:{self.uart_log}",
                 "-accel", "qtest",
                 "-chip-extension", f"file={library}",
-                "-machine", "rust-stm32-demo",
+                "-machine", machine,
                 "-qtest", "stdio",
             ],
             stdin=subprocess.PIPE,
@@ -113,6 +121,10 @@ def main() -> None:
         qtest.command("irq_intercept_in /machine/peripheral/armv7m")
         assert qtest.read32(DEMO_BASE) == 0x53544D32, "MMIO identification"
         assert qtest.read32(DEMO_BASE + 0x0C) == 16_000_000, "clock input"
+
+        ccr = qtest.read32(CCR_ADDR)
+        qtest.write32(CCR_ADDR, ccr | CCR_DC)
+        assert qtest.read32(CCR_ADDR) & CCR_DC == 0, "CCR.DC is RAZ/WI without controller"
 
         qtest.write32(DEMO_BASE + 0x04, 1)
         assert qtest.irq(0) == 1, "sysbus IRQ assertion"
