@@ -1,0 +1,360 @@
+name: Build QEMU chip extensions
+
+on:
+  push:
+    branches:
+      - feature/chip-extensions
+    tags:
+      - 'chip-extensions-v*'
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Tag to publish (for example chip-extensions-v0.1.0); leave empty for a build-only run'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    name: Linux x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out QEMU
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bison \
+            build-essential \
+            bzip2 \
+            flex \
+            libglib2.0-dev \
+            libpixman-1-dev \
+            ninja-build \
+            pkg-config \
+            python3-venv
+
+      - name: Build QEMU
+        run: |
+          set -euo pipefail
+          mkdir build
+          cd build
+          ../configure \
+            --target-list=arm-softmmu \
+            --enable-chip-extensions \
+            --disable-docs \
+            --disable-werror \
+            --disable-gtk \
+            --disable-sdl \
+            --disable-vnc \
+            --disable-curses \
+            --disable-dbus-display \
+            --disable-spice \
+            --disable-opengl \
+            --disable-usb-redir \
+            --disable-smartcard \
+            --disable-xkbcommon \
+            --disable-guest-agent \
+            --disable-guest-agent-msi \
+            --disable-tools \
+            --disable-tests
+          make -j"$(nproc)"
+
+      - name: Build Rust demo extension
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path extensions/rust/Cargo.toml
+          test -f extensions/rust/target/release/libqemu_stm32_demo_extension.so
+
+      - name: Package Linux build
+        run: |
+          set -euo pipefail
+          pkg=qemu-chip-extensions-linux-x86_64
+          stage="$PWD/stage-linux"
+          make -C build install DESTDIR="$stage"
+          mkdir -p "package/$pkg/bin" "package/$pkg/share"
+          cp -a "$stage/usr/local/bin/qemu-system-arm" "package/$pkg/bin/"
+          cp -a "$stage/usr/local/share/qemu" "package/$pkg/share/qemu"
+          cp -a extensions/rust/target/release/libqemu_stm32_demo_extension.so "package/$pkg/bin/"
+          cat > "package/$pkg/README.md" <<'EOF'
+          # QEMU chip extensions (Linux x86_64)
+
+          This package contains `qemu-system-arm` built with `--enable-chip-extensions`
+          and the Rust STM32 demo extension (`libqemu_stm32_demo_extension.so`).
+
+          Contents:
+
+          - `bin/qemu-system-arm`
+          - `bin/libqemu_stm32_demo_extension.so`
+          - `share/qemu/` QEMU runtime data files (firmware, keymaps, device trees)
+          - `README.md`
+
+          The `bin/` and `share/` directories must stay together; QEMU locates its
+          runtime data relative to the executable. The Linux binary uses the system
+          GLib (including gmodule) and Pixman runtime libraries.
+
+          Usage from the extracted package directory:
+
+          ```sh
+          ./bin/qemu-system-arm \
+            -chip-extension file=bin/libqemu_stm32_demo_extension.so \
+            -machine help
+
+          ./bin/qemu-system-arm \
+            -chip-extension file=bin/libqemu_stm32_demo_extension.so \
+            -machine rust-stm32-demo \
+            -display none -serial stdio
+          ```
+
+          Chip extensions are trusted native code loaded into the QEMU process; only
+          load extension libraries you trust.
+          EOF
+          mkdir -p dist
+          tar -C package -czf "dist/$pkg.tar.gz" "$pkg"
+          (cd dist && sha256sum "$pkg.tar.gz" > "$pkg.tar.gz.sha256")
+
+      - name: Upload Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-chip-extensions-linux-x86_64
+          path: |
+            dist/qemu-chip-extensions-linux-x86_64.tar.gz
+            dist/qemu-chip-extensions-linux-x86_64.tar.gz.sha256
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows x86_64 (MSYS2 UCRT64)
+    runs-on: windows-latest
+    env:
+      MSYS: winsymlinks:native
+      CHERE_INVOKING: 1
+    steps:
+      - name: Enable symbolic links for QEMU headers
+        shell: pwsh
+        run: git config --global core.symlinks true
+
+      - name: Check out QEMU
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install MSYS2 UCRT64 build dependencies
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            bison
+            bzip2
+            diffutils
+            flex
+            git
+            grep
+            make
+            sed
+            tar
+            zip
+            mingw-w64-ucrt-x86_64-ca-certificates
+            mingw-w64-ucrt-x86_64-glib2
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pixman
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-python-certifi
+            mingw-w64-ucrt-x86_64-python-setuptools
+            mingw-w64-ucrt-x86_64-python-wheel
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-toolchain
+
+      - name: Build QEMU
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          test -L subprojects/libvhost-user/standard-headers/linux
+          mkdir build
+          cd build
+          ../configure \
+            --target-list=arm-softmmu \
+            --enable-chip-extensions \
+            --disable-docs \
+            --disable-werror \
+            --disable-gtk \
+            --disable-sdl \
+            --disable-vnc \
+            --disable-curses \
+            --disable-dbus-display \
+            --disable-spice \
+            --disable-opengl \
+            --disable-usb-redir \
+            --disable-smartcard \
+            --disable-xkbcommon \
+            --disable-guest-agent \
+            --disable-guest-agent-msi \
+            --disable-tools \
+            --disable-tests
+          make -j"$(nproc)"
+
+      - name: Build Rust demo extension
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path extensions/rust/Cargo.toml
+          test -f extensions/rust/target/release/qemu_stm32_demo_extension.dll
+
+      - name: Package Windows build
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          pkg=qemu-chip-extensions-windows-x86_64
+          stage="$PWD/stage-windows"
+          make -C build install DESTDIR="$(cygpath -m "$stage")"
+          pkgdir="package/$pkg"
+          mkdir -p "$pkgdir"
+          cp -a "$stage/qemu-system-arm.exe" "$pkgdir/"
+          cp -a "$stage/share" "$pkgdir/share"
+          cp -a extensions/rust/target/release/qemu_stm32_demo_extension.dll "$pkgdir/"
+
+          copy_deps() {
+            local pkgdir="$1"
+            shift
+            local queue=("$@")
+            local binary dll
+            while ((${#queue[@]} > 0)); do
+              binary="${queue[0]}"
+              queue=("${queue[@]:1}")
+              while IFS= read -r dll; do
+                [ -n "$dll" ] || continue
+                [ ! -e "$pkgdir/$dll" ] || continue
+                if [ -f "/ucrt64/bin/$dll" ]; then
+                  cp -p "/ucrt64/bin/$dll" "$pkgdir/$dll"
+                  echo "Copied runtime DLL: $dll"
+                  queue+=("$pkgdir/$dll")
+                fi
+              done < <(objdump -p "$binary" | awk '/DLL Name:/ {print $3}')
+            done
+          }
+
+          copy_deps "$pkgdir" "$pkgdir/qemu-system-arm.exe" "$pkgdir/qemu_stm32_demo_extension.dll"
+          test -f "$pkgdir/libglib-2.0-0.dll"
+
+          cat > "$pkgdir/README.md" <<'EOF'
+          # QEMU chip extensions (Windows x86_64, MSYS2 UCRT64)
+
+          This package contains `qemu-system-arm.exe` built with `--enable-chip-extensions`
+          and the Rust STM32 demo extension (`qemu_stm32_demo_extension.dll`).
+
+          Contents:
+
+          - `qemu-system-arm.exe`
+          - `qemu_stm32_demo_extension.dll`
+          - non-system runtime DLLs copied from MSYS2 UCRT64 so the package is portable
+          - `share/` QEMU runtime data files (firmware, keymaps, device trees)
+          - `README.md`
+
+          Keep the executable, DLLs, and `share/` directory together; QEMU locates its
+          runtime data relative to the executable.
+
+          Usage from the extracted package directory (PowerShell or cmd.exe):
+
+          ```powershell
+          .\qemu-system-arm.exe -chip-extension file=qemu_stm32_demo_extension.dll -machine help
+          .\qemu-system-arm.exe -chip-extension file=qemu_stm32_demo_extension.dll -machine rust-stm32-demo -display none -serial stdio
+          ```
+
+          Chip extensions are trusted native code loaded into the QEMU process; only
+          load extension libraries you trust.
+          EOF
+          mkdir -p dist
+          (cd package && zip -q -r "../dist/$pkg.zip" "$pkg")
+          (cd dist && sha256sum "$pkg.zip" > "$pkg.zip.sha256")
+
+      - name: Upload Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-chip-extensions-windows-x86_64
+          path: |
+            dist/qemu-chip-extensions-windows-x86_64.zip
+            dist/qemu-chip-extensions-windows-x86_64.zip.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs:
+      - build-linux
+      - build-windows
+    if: |
+      (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/chip-extensions-v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux package
+        uses: actions/download-artifact@v4
+        with:
+          name: qemu-chip-extensions-linux-x86_64
+          path: release-assets
+
+      - name: Download Windows package
+        uses: actions/download-artifact@v4
+        with:
+          name: qemu-chip-extensions-windows-x86_64
+          path: release-assets
+
+      - name: Create release checksums
+        run: |
+          set -euo pipefail
+          cd release-assets
+          test -s qemu-chip-extensions-linux-x86_64.tar.gz
+          test -s qemu-chip-extensions-windows-x86_64.zip
+          sha256sum \
+            qemu-chip-extensions-linux-x86_64.tar.gz \
+            qemu-chip-extensions-windows-x86_64.zip > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_RELEASE_TAG"
+          else
+            tag="$REF_NAME"
+          fi
+          if [ -z "$tag" ]; then
+            echo "release_tag is required for workflow_dispatch releases" >&2
+            exit 1
+          fi
+          case "$tag" in
+            chip-extensions-v*) ;;
+            *)
+              echo "refusing to publish non-chip-extensions tag: $tag" >&2
+              exit 1
+              ;;
+          esac
+          cd release-assets
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; uploading assets with --clobber"
+          else
+            gh release create "$tag" \
+              --target "$GITHUB_SHA" \
+              --title "QEMU chip extensions $tag" \
+              --notes "Patched qemu-system-arm (arm-softmmu) with chip extension support and the Rust stm32-demo extension. Built from commit $GITHUB_SHA."
+          fi
+          gh release upload "$tag" \
+            qemu-chip-extensions-linux-x86_64.tar.gz \
+            qemu-chip-extensions-windows-x86_64.zip \
+            SHA256SUMS \
+            --clobber
